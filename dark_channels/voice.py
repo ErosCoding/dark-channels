@@ -1,7 +1,10 @@
-"""Narração em PT-BR com o VoiceStudio local (custo US$ 0, nenhuma chave paga).
+"""Narração em PT-BR local (custo US$ 0, nenhuma chave paga).
 
-O VoiceStudio roda inteiro na máquina e expõe um endpoint compatível com a API
-da OpenAI em ``POST /v1/audio/speech``. Nada é enviado para fora.
+Motor padrão: Piper, com voz pt_BR nativa (``pt_BR-cadu-medium`` ou
+``pt_BR-jeff-medium``). Roda como processo separado, na CPU, sem servidor.
+Alternativa: qualquer motor de licença comercial do VoiceStudio local, que
+expõe um endpoint compatível com a API da OpenAI em ``POST /v1/audio/speech``
+(por exemplo ``supertonic3``). Nada é enviado para fora da máquina.
 
 Gera **um arquivo de áudio por cena** do roteiro, não um arquivo único. É isso
 que permite ao render.py saber a duração exata de cada cena e sincronizar
@@ -62,14 +65,47 @@ MOTORES_NAO_COMERCIAIS = frozenset({
 # algo como "narração oficial Supertone".
 # Parecer completo: Shared\2026-11-20-parecer-licenca-supertonic-3-narracao.md
 
+# --- Piper -----------------------------------------------------------------
+# Padrão desde 30/11/2026: o Eros ouviu o Supertonic-3 e a pronúncia saiu com
+# cara de português de Portugal. O Piper tem vozes treinadas em pt_BR.
+#
+# FRONTEIRA DE LICENÇA: o motor do Piper (OHF-Voice/piper1-gpl) é GPL-3.0.
+# Por isso ele é chamado como PROGRAMA SEPARADO (`python -m piper` num
+# ambiente próprio) e NUNCA importado aqui, nem listado no requirements.txt,
+# nem copiado para este repositório. A GPL cobre o programa, não o áudio que
+# ele gera. Há um teste que falha se alguém importar o piper neste pacote.
+MOTOR_PIPER = "piper"
+
+# Vozes do Piper liberadas para canal monetizado. Lista FECHADA de propósito:
+# cada voz do Piper tem licença própria, que vem dos dados de treino, e várias
+# são não comerciais. Só entra aqui voz com a cadeia de treino inteira
+# conferida no MODEL_CARD.
+#
+# Conferido em 30/11/2026 nos MODEL_CARD de
+# https://huggingface.co/rhasspy/piper-voices/tree/main/pt/pt_BR :
+#   cadu e jeff (medium): dataset CC0, fine-tune da base nl_BE "rdh" medium,
+#   que é CC0 1.0 e foi treinada do zero. Nenhum elo exige atribuição.
+# FORA DE PROPÓSITO: pt_BR-faber-medium, que descende da base Hi-Fi TTS
+# (CC BY 4.0) e exige atribuição (docs/COMMERCIAL_USE.md do piper1-gpl).
+VOZES_PIPER_LIBERADAS = frozenset({
+    "pt_BR-cadu-medium",
+    "pt_BR-jeff-medium",
+})
+
+# Voz usada quando o config.yaml não traz `name`. Depende do motor: o nome de
+# uma voz do Piper não existe no Supertonic, e vice-versa.
+VOZ_PADRAO_POR_MOTOR = {
+    MOTOR_PIPER: "pt_BR-cadu-medium",
+    "supertonic3": "M1",
+}
+
 # Padrões de voz, se o config.yaml do canal não disser nada. O padrão é um
 # motor de licença comercial de propósito: o padrão do VoiceStudio é o
 # omnivoice, que não serve para canal monetizado.
 DEFAULT_VOICE = {
-    "engine": "supertonic3",  # Supertone/supertonic-3: MIT + OpenRAIL-M
-    "name": "M1",
+    "engine": MOTOR_PIPER,
     "speed": 1.0,
-    "language": "pt",
+    "language": "pt-BR",
     "pause_between_scenes_ms": 450,
     "format": "wav",
 }
@@ -77,6 +113,21 @@ DEFAULT_VOICE = {
 
 class LicencaNaoComercialError(RuntimeError):
     """Pedido de narração com um motor que não pode ser usado comercialmente."""
+
+
+class VozNaoLiberadaError(RuntimeError):
+    """Voz do Piper fora da lista conferida (licença ou atribuição pendente)."""
+
+
+def nome_da_voz(voice: dict | None, engine: str) -> str:
+    """Nome da voz pedida, ou o padrão do motor."""
+    nome = (voice or {}).get("name") or VOZ_PADRAO_POR_MOTOR.get(engine)
+    if not nome:
+        raise ValueError(
+            f"O motor '{engine}' não tem voz padrão: defina `voice.name` no "
+            "config.yaml do canal."
+        )
+    return str(nome).strip()
 
 
 def resolver_motor(voice: dict | None = None) -> str:
@@ -95,7 +146,124 @@ def resolver_motor(voice: dict | None = None) -> str:
             f"(padrão atual: {DEFAULT_VOICE['engine']}) e confira em "
             "`voicestudio models license show <repo_id>`."
         )
+    if engine == MOTOR_PIPER:
+        nome = nome_da_voz(voice, engine)
+        if nome not in VOZES_PIPER_LIBERADAS:
+            raise VozNaoLiberadaError(
+                f"A voz do Piper '{nome}' não está em VOZES_PIPER_LIBERADAS. "
+                "Cada voz do Piper tem licença própria; confira o MODEL_CARD "
+                "dela (e o da voz-base de que foi derivada) antes de liberar. "
+                f"Liberadas: {', '.join(sorted(VOZES_PIPER_LIBERADAS))}."
+            )
     return engine
+
+
+# --- Piper: instalação fora do repositório -----------------------------------
+
+def piper_home() -> Path:
+    """Pasta da instalação do Piper (ambiente Python + vozes)."""
+    explicito = os.environ.get("PIPER_HOME")
+    if explicito:
+        return Path(explicito).expanduser()
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "piper-tts"
+    return Path.home() / ".local" / "share" / "piper-tts"
+
+
+def piper_python() -> Path:
+    """Python do ambiente onde o piper-tts está instalado."""
+    explicito = os.environ.get("PIPER_PYTHON")
+    if explicito:
+        return Path(explicito).expanduser()
+    venv = piper_home() / ".venv"
+    return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def piper_vozes_dir() -> Path:
+    explicito = os.environ.get("PIPER_VOICES_DIR")
+    return Path(explicito).expanduser() if explicito else piper_home() / "vozes"
+
+
+def piper_pronto(nome: str) -> str | None:
+    """None se o Piper e a voz estão instalados; senão, o que falta."""
+    python = piper_python()
+    if not python.exists():
+        return (
+            f"Piper não encontrado em {python}. Instale conforme o README "
+            "(seção Narração local), ou defina PIPER_PYTHON."
+        )
+    vozes = piper_vozes_dir()
+    for arquivo in (f"{nome}.onnx", f"{nome}.onnx.json"):
+        if not (vozes / arquivo).exists():
+            return (
+                f"Voz '{nome}' não encontrada: falta {vozes / arquivo}. Baixe "
+                "conforme o README, ou defina PIPER_VOICES_DIR."
+            )
+    return None
+
+
+def comando_piper(nome: str, entrada: Path, saida: Path, speed: float) -> list[str]:
+    """Linha de comando do Piper. Programa separado, nunca importado.
+
+    ``-I`` isola o interpretador: não lê módulos da pasta atual nem variáveis
+    PYTHON*, então um ``piper/`` qualquer na pasta de trabalho não é executado.
+    O texto vai por arquivo, não pela linha de comando, para não depender da
+    codificação do console nem do limite de tamanho do Windows.
+    """
+    if speed <= 0:
+        raise ValueError(f"speed precisa ser positivo, veio {speed}.")
+    return [
+        str(piper_python()), "-I", "-m", "piper",
+        "--model", nome,
+        "--data-dir", str(piper_vozes_dir()),
+        "--input-file", str(entrada),
+        "--output-file", str(saida),
+        # No Piper, length_scale é o inverso da velocidade: 0,9 fala mais rápido.
+        "--length-scale", f"{1.0 / speed:.4f}",
+    ]
+
+
+def _executar_piper(cmd: list[str], timeout: float) -> None:
+    result = subprocess.run(cmd, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Piper falhou ({result.returncode}): {result.stderr.strip()[-800:]}"
+        )
+
+
+def _sintetizar_piper(texto: str, saida: Path, voice: dict, timeout: float) -> None:
+    nome = nome_da_voz(voice, MOTOR_PIPER)
+    falta = piper_pronto(nome)
+    if falta:
+        raise RuntimeError(falta)
+    # Uma linha só: o Piper narra cada linha do arquivo como um enunciado.
+    entrada = saida.with_suffix(".entrada.txt")
+    entrada.write_text(" ".join(texto.split()) + "\n", encoding="utf-8")
+    try:
+        _executar_piper(
+            comando_piper(nome, entrada, saida, float(voice.get("speed", 1.0))),
+            timeout,
+        )
+    finally:
+        entrada.unlink(missing_ok=True)
+    if not saida.exists() or saida.stat().st_size <= 44:  # 44 = só cabeçalho WAV
+        raise RuntimeError(f"Piper não gerou áudio em {saida}.")
+
+
+def motor_pronto(voice: dict | None = None) -> str | None:
+    """None se o motor pedido está pronto para narrar; senão, o que falta."""
+    voice = voice_settings() if voice is None else voice
+    engine = resolver_motor(voice)
+    if engine == MOTOR_PIPER:
+        return piper_pronto(nome_da_voz(voice, engine))
+    if not is_up():
+        return (
+            f"VoiceStudio não está respondendo em {base_url()}. Abra o "
+            "aplicativo VoiceStudio (ele sobe o backend local) e repita."
+        )
+    return None
 
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
@@ -230,29 +398,34 @@ def synthesize(text: str, out_path: str | Path, voice: dict | None = None,
     if not blocks:
         raise ValueError("Texto vazio: nada para narrar.")
 
-    engine = resolver_motor(voice)  # recusa motor de licença não comercial
+    engine = resolver_motor(voice)  # recusa motor não comercial e voz não liberada
     fmt = voice.get("format", "wav")
+    if engine == MOTOR_PIPER and fmt != "wav":
+        raise ValueError(f"O Piper só gera WAV; o config pede '{fmt}'.")
     parts: list[Path] = []
     for index, block in enumerate(blocks):
-        payload = {
-            "model": engine,
-            "input": block,
-            "voice": voice.get("name") or DEFAULT_VOICE["name"],
-            "response_format": fmt,
-            "speed": float(voice.get("speed", 1.0)),
-            "language": voice.get("language", "pt"),
-        }
-        if voice.get("instruct"):
-            payload["instruct"] = voice["instruct"]
-        audio = _request("/v1/audio/speech", payload, timeout)
-        if not audio:
-            raise RuntimeError("VoiceStudio devolveu áudio vazio.")
+        destino = out_path if len(blocks) == 1 else out_path.with_name(
+            f"{out_path.stem}.parte{index:02d}{out_path.suffix}")
+        if engine == MOTOR_PIPER:
+            _sintetizar_piper(block, destino, voice, timeout)
+        else:
+            payload = {
+                "model": engine,
+                "input": block,
+                "voice": nome_da_voz(voice, engine),
+                "response_format": fmt,
+                "speed": float(voice.get("speed", 1.0)),
+                "language": voice.get("language", "pt"),
+            }
+            if voice.get("instruct"):
+                payload["instruct"] = voice["instruct"]
+            audio = _request("/v1/audio/speech", payload, timeout)
+            if not audio:
+                raise RuntimeError("VoiceStudio devolveu áudio vazio.")
+            destino.write_bytes(audio)
         if len(blocks) == 1:
-            out_path.write_bytes(audio)
             return out_path
-        part = out_path.with_name(f"{out_path.stem}.parte{index:02d}{out_path.suffix}")
-        part.write_bytes(audio)
-        parts.append(part)
+        parts.append(destino)
 
     concat_audio(parts, out_path)
     for part in parts:
@@ -395,7 +568,7 @@ def narrate_script(script: dict, out_dir: str | Path, voice: dict | None = None,
 
     manifest = {
         "engine": engine,
-        "voice": voice.get("name") or DEFAULT_VOICE["name"],
+        "voice": nome_da_voz(voice, engine),
         "language": voice.get("language", "pt"),
         "speed": float(voice.get("speed", 1.0)),
         "pause_between_scenes_ms": voice.get("pause_between_scenes_ms", 0),
@@ -455,11 +628,9 @@ def main() -> None:
     cfg = load_channel(a.channel) if a.channel else None
     voice = voice_settings(cfg)
 
-    if not is_up():
-        raise SystemExit(
-            f"VoiceStudio não está respondendo em {base_url()}. "
-            "Abra o aplicativo VoiceStudio (ele sobe o backend local) e repita."
-        )
+    falta = motor_pronto(voice)
+    if falta:
+        raise SystemExit(falta)
 
     if a.texto:
         out = Path(a.saida or DATA_DIR / "amostra-narracao.wav")
