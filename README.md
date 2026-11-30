@@ -173,6 +173,13 @@ registrada). Formato do `midias.json`:
 ]
 ```
 
+**Várias mídias por cena:** todas as que apontam para a mesma `scene` entram,
+na ordem do arquivo, repartindo o tempo da cena em planos iguais (a soma dos
+frames é exata, então a sincronia com a narração não muda). Cada imagem fixa
+ganha um zoom lento que dura o plano inteiro. Conte com **uma mídia a cada
+6 s de narração**: uma cena de 35 s pede 6. O `render.py` lista no relatório
+as cenas com plano acima de 6 s e quantas mídias elas pediriam.
+
 ## Regras para não perder a monetização
 
 - Roteiro original por vídeo, sempre aprovado por um humano antes de publicar.

@@ -32,6 +32,18 @@ FPS = 30
 # são 33 ms; abaixo disso é arredondamento de contêiner, não fala cortada.
 TOLERANCIA_SEGUNDOS = 1.0 / FPS
 
+# Quanto o zoom lento (Ken Burns) aproxima ao longo de UM plano inteiro.
+# O incremento é calculado pela duração do plano: o movimento vai do primeiro
+# ao último frame. Antes era fixo (+0,0006 por frame, teto 1,12), o que
+# esgotava o zoom em 6,7 s e congelava a imagem no resto da cena — medido em
+# 30/11/2026: SSIM 0,999995 entre os segundos 10 e 30 de uma cena de 35 s.
+ZOOM_FINAL = 1.12
+
+# Plano de imagem fixa acima disto fica arrastado num vídeo narrado. Não é
+# erro: o relatório lista as cenas assim e quantas mídias elas pediriam, para
+# o Diretor de Arte saber quantas imagens faltam.
+PLANO_MAXIMO_SEGUNDOS = 6.0
+
 # Fontes de mídia que o time aceita. Material de terceiros fora desta lista não
 # entra em vídeo nosso.
 FONTES_ACEITAS = {
@@ -136,12 +148,52 @@ def duracoes_da_linha_do_tempo(manifest: dict) -> list[float]:
     return duracoes
 
 
-def segmento_de_cena(midia: dict, duracao: float, saida: Path,
-                     movimento: bool = True) -> Path:
-    """Gera um trecho de vídeo mudo, do tamanho exato da narração da cena.
+def frames_da_cena(duracao: float) -> int:
+    """Frames que a cena ocupa, arredondados para cima.
 
-    Arredonda os frames para cima: é melhor sobrar um frame de imagem, que o
-    ``-shortest`` da mixagem apara, do que faltar e cortar a voz.
+    É melhor sobrar um frame de imagem, que o ``-shortest`` da mixagem apara,
+    do que faltar e cortar a voz.
+    """
+    return max(math.ceil(duracao * FPS), 1)
+
+
+def dividir_frames(total: int, partes: int) -> list[int]:
+    """Reparte ``total`` frames em ``partes`` planos, somando exatamente o total.
+
+    A soma exata é o que garante que dividir uma cena em vários planos não
+    muda a duração dela nem a sincronia com a narração.
+    """
+    if total < 1 or partes < 1:
+        raise ValueError(f"Não dá para dividir {total} frames em {partes} planos.")
+    partes = min(partes, total)
+    base, sobra = divmod(total, partes)
+    return [base + (1 if i < sobra else 0) for i in range(partes)]
+
+
+def filtro_zoom(frames: int) -> str:
+    """Zoom lento que vai de 1,0 a ZOOM_FINAL ao longo de todo o plano."""
+    passo = (ZOOM_FINAL - 1.0) / max(frames - 1, 1)
+    return (
+        f"scale={LARGURA * 2}:{ALTURA * 2}:force_original_aspect_ratio=increase,"
+        f"crop={LARGURA * 2}:{ALTURA * 2},"
+        f"zoompan=z='1+{passo:.8f}*on'"
+        f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        f":d={frames}:s={LARGURA}x{ALTURA}:fps={FPS},"
+        f"format=yuv420p"
+    )
+
+
+def planos_sugeridos(duracao: float) -> int:
+    """Quantas mídias a cena pediria para nenhum plano passar do máximo."""
+    return max(math.ceil(duracao / PLANO_MAXIMO_SEGUNDOS), 1)
+
+
+def segmento_de_cena(midia: dict, duracao: float, saida: Path,
+                     movimento: bool = True, frames: int | None = None) -> Path:
+    """Gera um trecho de vídeo mudo, do tamanho exato pedido.
+
+    ``frames`` manda quando vem preenchido (é o caso de um plano dentro de uma
+    cena com várias mídias); senão sai de ``duracao``.
 
     Quem decide o tamanho é ``-frames:v``, não ``-t`` na entrada. Com ``-t`` o
     ffmpeg limita a entrada antes, e uma duração que não cai em frame inteiro
@@ -149,7 +201,8 @@ def segmento_de_cena(midia: dict, duracao: float, saida: Path,
     montagem em 0,34 s no primeiro teste.
     """
     origem = str(Path(midia["path"]).resolve())
-    frames = max(math.ceil(duracao * FPS), 1)
+    if frames is None:
+        frames = frames_da_cena(duracao)
 
     if e_video(origem):
         # Vídeo: dá a volta quantas vezes precisar; -frames:v corta no ponto.
@@ -167,14 +220,7 @@ def segmento_de_cena(midia: dict, duracao: float, saida: Path,
 
     # Imagem fixa: um leve zoom (Ken Burns) evita tela morta.
     if movimento:
-        filtro = (
-            f"scale={LARGURA * 2}:{ALTURA * 2}:force_original_aspect_ratio=increase,"
-            f"crop={LARGURA * 2}:{ALTURA * 2},"
-            f"zoompan=z='min(1+0.0006*on,1.12)'"
-            f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-            f":d={frames}:s={LARGURA}x{ALTURA}:fps={FPS},"
-            f"format=yuv420p"
-        )
+        filtro = filtro_zoom(frames)
     else:
         filtro = (
             f"scale={LARGURA}:{ALTURA}:force_original_aspect_ratio=increase,"
@@ -250,12 +296,28 @@ def render(narracao_manifest: str | Path, midias: str | Path, saida: str | Path,
 
     duracoes = duracoes_da_linha_do_tempo(manifest)
     segmentos = []
+    planos_longos = []
+    usadas = []
     for cena, midias_da_cena, duracao_na_tela in zip(cenas, distribuidas, duracoes):
-        destino = trabalho / f"cena-{cena['index']:03d}.mp4"
-        segmento_de_cena(
-            midias_da_cena[0], duracao_na_tela, destino, movimento=movimento
-        )
-        segmentos.append(destino)
+        # Todas as mídias da cena entram, em ordem, repartindo o tempo dela.
+        # Antes só a primeira era usada e as outras sumiam sem aviso.
+        repartidos = dividir_frames(frames_da_cena(duracao_na_tela), len(midias_da_cena))
+        for plano, (midia, frames) in enumerate(zip(midias_da_cena, repartidos)):
+            destino = trabalho / f"cena-{cena['index']:03d}-plano-{plano:02d}.mp4"
+            segmento_de_cena(midia, frames / FPS, destino,
+                             movimento=movimento, frames=frames)
+            segmentos.append(destino)
+            usadas.append({k: v for k, v in midia.items()
+                           if k in ("path", "source", "license", "credit", "url")})
+        por_plano = duracao_na_tela / len(repartidos)
+        if por_plano > PLANO_MAXIMO_SEGUNDOS:
+            planos_longos.append({
+                "cena": cena["index"],
+                "duracao": round(duracao_na_tela, 2),
+                "midias": len(repartidos),
+                "segundos_por_plano": round(por_plano, 1),
+                "midias_sugeridas": planos_sugeridos(duracao_na_tela),
+            })
 
     video_mudo = trabalho / "video-mudo.mp4"
     concatenar(segmentos, video_mudo)
@@ -271,15 +333,13 @@ def render(narracao_manifest: str | Path, midias: str | Path, saida: str | Path,
             "narração do manifesto: o fim da fala foi cortado. Confira as "
             "durações das cenas e as pausas entre elas."
         )
-    usadas = [
-        {k: v for k, v in m[0].items() if k in ("path", "source", "license", "credit", "url")}
-        for m in distribuidas
-    ]
     return {
         "saida": str(saida),
         "duracao_segundos": duracao,
         "duracao_minutos": round(duracao / 60, 2),
         "cenas": len(cenas),
+        "planos": len(segmentos),
+        "planos_longos": planos_longos,
         "midias": usadas,
         "musica": musica,
     }
@@ -299,7 +359,11 @@ def main() -> None:
     musica = json.loads(Path(a.musica).read_text(encoding="utf-8")) if a.musica else None
     relatorio = render(a.narracao, a.midias, a.saida, musica=musica,
                        movimento=not a.sem_movimento)
-    print(f"Vídeo de {relatorio['duracao_minutos']:.1f} min em {relatorio['saida']}")
+    print(f"Vídeo de {relatorio['duracao_minutos']:.1f} min em {relatorio['saida']} "
+          f"({relatorio['planos']} planos em {relatorio['cenas']} cenas)")
+    for longo in relatorio["planos_longos"]:
+        print(f"Plano longo na cena {longo['cena']}: {longo['segundos_por_plano']} s "
+              f"por mídia; pediria {longo['midias_sugeridas']} mídias, tem {longo['midias']}.")
     if not 8 <= relatorio["duracao_minutos"] <= 15:
         print("Atenção: fora da faixa de 8 a 15 min combinada para o vídeo longo.")
 

@@ -1,13 +1,22 @@
 import json
+import re
+import shutil
+import subprocess
 
 import pytest
 
 from dark_channels import shorts, subtitles
 from dark_channels.render import (
+    FPS,
+    ZOOM_FINAL,
     MediaError,
     carregar_midias,
+    dividir_frames,
     duracoes_da_linha_do_tempo,
+    filtro_zoom,
     midias_por_cena,
+    planos_sugeridos,
+    render,
     validar_midia,
 )
 
@@ -263,3 +272,82 @@ def test_montar_todos_recusa_roteiro_nao_aprovado(tmp_path):
     )
     with pytest.raises(RuntimeError, match="aprovação humana"):
         shorts.montar_todos(roteiro, tmp_path / "n.json", tmp_path / "v.mp4", tmp_path)
+
+
+# --- várias mídias por cena e zoom que não congela ----------------------------
+
+def test_dividir_frames_soma_exatamente_o_total():
+    # A soma exata é o que mantém a cena do tamanho da narração.
+    for total, partes in [(1050, 5), (1051, 5), (7, 3), (30, 1)]:
+        repartidos = dividir_frames(total, partes)
+        assert sum(repartidos) == total
+        assert len(repartidos) == partes
+        assert max(repartidos) - min(repartidos) <= 1
+
+
+def test_dividir_frames_nao_cria_plano_vazio():
+    assert dividir_frames(2, 5) == [1, 1]
+
+
+def test_dividir_frames_recusa_entrada_invalida():
+    with pytest.raises(ValueError):
+        dividir_frames(0, 2)
+
+
+def test_zoom_ocupa_o_plano_inteiro():
+    # O zoom antigo (+0,0006/frame, teto 1,12) acabava em 6,7 s e congelava
+    # o resto da cena. Agora o passo depende do tamanho do plano.
+    frames = 35 * FPS
+    filtro = filtro_zoom(frames)
+    passo = float(re.search(r"z='1\+([0-9.]+)\*on'", filtro).group(1))
+    assert 1 + passo * (frames - 1) == pytest.approx(ZOOM_FINAL, abs=1e-4)
+    assert "min(" not in filtro
+
+
+def test_planos_sugeridos():
+    assert planos_sugeridos(5.0) == 1
+    assert planos_sugeridos(35.0) == 6
+
+
+def _ffmpeg_ok() -> bool:
+    return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+@pytest.mark.skipif(not _ffmpeg_ok(), reason="ffmpeg/ffprobe não estão no PATH")
+def test_render_usa_todas_as_midias_e_mantem_a_duracao(tmp_path):
+    def _gerar(args, destino):
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args,
+                        str(destino)], check=True)
+        return destino
+
+    imagens = [_gerar(["-f", "lavfi", "-i", f"color=c={cor}:s=640x360", "-frames:v", "1"],
+                      tmp_path / f"{cor}.png") for cor in ("red", "green", "blue")]
+    narracao = tmp_path / "narracao"
+    narracao.mkdir()
+    _gerar(["-f", "lavfi", "-i", "anullsrc=channel_layout=mono:sample_rate=22050",
+            "-t", "4.5", "-c:a", "pcm_s16le"], narracao / "narracao.wav")
+    manifesto = {
+        "total_duration": 4.5, "full_audio": "narracao.wav",
+        "scenes": [{"index": 0, "start": 0.0, "end": 3.0, "duration": 3.0},
+                   {"index": 1, "start": 3.0, "end": 4.5, "duration": 1.5}],
+    }
+    (narracao / "manifesto.json").write_text(json.dumps(manifesto), encoding="utf-8")
+    midias = [{"path": str(imagens[0]), "source": "propria", "license": "teste", "scene": 0},
+              {"path": str(imagens[1]), "source": "propria", "license": "teste", "scene": 0},
+              {"path": str(imagens[2]), "source": "propria", "license": "teste", "scene": 1}]
+    (tmp_path / "midias.json").write_text(json.dumps(midias), encoding="utf-8")
+
+    rel = render(narracao / "manifesto.json", tmp_path / "midias.json", tmp_path / "v.mp4")
+    assert rel["planos"] == 3
+    assert [m["path"] for m in rel["midias"]] == [str(p) for p in imagens]
+    assert rel["duracao_segundos"] == pytest.approx(4.5, abs=1.0 / FPS + 0.01)
+    assert rel["planos_longos"] == []
+
+    # A primeira cena mostra o vermelho e depois o verde, não só o vermelho.
+    def _cor(segundo):
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", str(segundo), "-i", str(tmp_path / "v.mp4"),
+             "-frames:v", "1", "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True, check=True).stdout
+        return max(range(3), key=lambda i: out[i])
+    assert [_cor(0.5), _cor(2.5), _cor(4.0)] == [0, 1, 2]
