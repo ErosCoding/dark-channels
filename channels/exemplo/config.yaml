@@ -14,23 +14,23 @@ cadence:
   publish_hours: ["18:00"]
   timezone: America/Sao_Paulo
 voice:
-  # Narração pelo VoiceStudio local (custo US$ 0, nenhuma chave de API).
+  # Narração local (custo US$ 0, nenhuma chave de API).
   #
-  # ATENÇÃO DE LICENÇA: o motor padrão do VoiceStudio (omnivoice, modelo
-  # k2-fsa/OmniVoice) é CC-BY-NC, ou seja, NÃO COMERCIAL. Um canal que
-  # pretende monetizar não pode usá-lo. Só troque este campo por um motor
-  # cujo modelo tenha licença comercial (apache-2.0 ou MIT), conferindo em
-  # `voicestudio models license show <repo_id>`.
-  # Validado em 20/11/2026: supertonic3 (Supertone/supertonic-3), código MIT
-  # e pesos OpenRAIL-M, que permite uso comercial. 31 idiomas, 44,1 kHz,
-  # roda em CPU. Vozes prontas: M1, M3, M4, M5, F3, F4, F5.
-  # Testados e descartados: omnivoice (CC-BY-NC, não comercial),
-  # moss-tts-nano (bug do sidecar na 0.5.8), voxcpm2 (não cabe no disco).
-  engine: supertonic3
-  name: M1                 # voz padrão; troque por outra da lista acima
-  # pt-BR explícito, não "pt". A documentação do VoiceStudio diz que "pt"
-  # sozinho já significa português brasileiro (docs/languages.md), mas a tag
-  # regional é aceita e não deixa a escolha depender de um padrão implícito.
+  # Padrão desde 30/11/2026: Piper com voz treinada em pt_BR. O Supertonic-3
+  # soou português de Portugal na audição do Eros.
+  # Vozes liberadas (MODEL_CARD conferido em 30/11/2026, cadeia inteira CC0):
+  #   pt_BR-cadu-medium, pt_BR-jeff-medium. Qualquer outra é recusada pelo
+  #   voice.py (VOZES_PIPER_LIBERADAS). NÃO use pt_BR-faber: exige atribuição.
+  #
+  # Alternativa: um motor do VoiceStudio com licença comercial, por exemplo
+  #   engine: supertonic3 / name: M1 (MIT + OpenRAIL-M, 44,1 kHz).
+  # NUNCA omnivoice: o modelo k2-fsa/OmniVoice é CC-BY-NC, não comercial.
+  # Testados e descartados: omnivoice (não comercial), moss-tts-nano (bug do
+  # sidecar na 0.5.8), voxcpm2 (não cabe no disco).
+  engine: piper
+  name: pt_BR-cadu-medium  # ou pt_BR-jeff-medium; o Eros escolhe ouvindo
+  # O Piper ignora este campo (o idioma vem da própria voz); o VoiceStudio usa.
+  # pt-BR explícito para não depender de padrão implícito se trocar de motor.
   language: pt-BR
   speed: 1.0
   pause_between_scenes_ms: 450
